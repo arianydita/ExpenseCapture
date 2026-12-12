@@ -1,0 +1,16 @@
+# secrets
+.env
+*.key
+# python
+__pycache__/
+.venv/
+venv/
+*.pyc
+# data & local db
+*.db
+*.sqlite3
+data/raw/
+uploads/
+# os / editor
+.DS_Store
+.vscode/
