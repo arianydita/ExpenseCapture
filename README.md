@@ -209,6 +209,7 @@ npx tsc --noEmit && npm run build
 | `samples/` | 5 Singapore + 5 Kuala Lumpur clean receipts (meals, hotels, rides, eSIM, alcohol, Malay labels, `$`-only currency) |
 | `samples_hard/` | 10 damaged receipts: faded totals, torn edges, glare, motion blur, a missing first digit, 4 pax |
 | `samples_sg_pax2/` | 10 Singapore receipts for 2 pax, each as a **clear** and a **damaged** photo, to compare what the AI reads against ground truth |
+| `samples_blockers/` | 7 Singapore pairs (trip 1–4 Dec 2026): each **B** version triggers one blocker (missing total, missing date, missing currency, unreadable, date outside trip, duplicate, torn hotel bill) and its **A** version passes. See the folder's README. |
 
 A good test of the "never invent a number" guardrail: upload a damaged receipt, check that unreadable fields come back **empty or low-confidence and flagged**, never filled in with a confident guess, then compare with its clear twin.
 
