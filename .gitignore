@@ -1,16 +1,24 @@
-# secrets
 .env
-*.key
-# python
+.env.*
+!.env.example
+node_modules/
+.next/
+out/
 __pycache__/
-.venv/
-venv/
 *.pyc
-# data & local db
-*.db
-*.sqlite3
+.pytest_cache/
+.venv/
 data/raw/
 uploads/
-# os / editor
+.vercel/
+*.tsbuildinfo
+next-env.d.ts
 .DS_Store
+# kept from the original .gitignore
+*.key
+*.db
+*.sqlite3
+venv/
 .vscode/
+ExpenseCapture.zip
+.ExpenseCapture.zip.bak
