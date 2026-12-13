@@ -88,6 +88,12 @@ class Rest:
                     raise DbError(413, "file too large")
             return bytes(buf)
 
+    def remove(self, bucket: str, paths: list[str]) -> None:
+        """Delete stored objects (receipt images). Missing objects are ignored by Storage."""
+        if paths:
+            self._check(self.client.request("DELETE", f"{self.base}/storage/v1/object/{bucket}",
+                                            json={"prefixes": paths}, headers=self.headers))
+
     def upload(self, bucket: str, path: str, data: bytes, content_type: str) -> None:
         h = {**self.headers, "Content-Type": content_type, "x-upsert": "false"}
         self._check(self.client.post(f"{self.base}/storage/v1/object/{bucket}/{quote(path)}", content=data, headers=h))

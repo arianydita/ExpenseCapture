@@ -4,6 +4,7 @@ import { usePathname } from "next/navigation";
 import { useState } from "react";
 import { DEMO_ROLES, demoSignIn } from "@/lib/supabase";
 import { useSession } from "@/lib/session";
+import { useAwaitingCount } from "@/lib/awaiting";
 import { ErrorBanner, Spinner } from "./ui";
 
 const ROLE_LABEL: Record<string, string> = Object.fromEntries(DEMO_ROLES.map((r) => [r.key, r.label]));
@@ -11,9 +12,13 @@ const ROLE_LABEL: Record<string, string> = Object.fromEntries(DEMO_ROLES.map((r)
 export function Header() {
   const { profile, signOut } = useSession();
   const path = usePathname();
-  const link = (href: string, label: string) => (
-    <Link href={href} className={`rounded-md px-3 py-1.5 text-sm ${path.startsWith(href) ? "bg-white/15 font-semibold" : "hover:bg-white/10"}`}
-      aria-current={path.startsWith(href) ? "page" : undefined}>{label}</Link>
+  const waiting = useAwaitingCount(profile, path);
+  const link = (href: string, label: string, badge = 0) => (
+    <Link href={href} className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm ${path.startsWith(href) ? "bg-white/15 font-semibold" : "hover:bg-white/10"}`}
+      aria-current={path.startsWith(href) ? "page" : undefined}>
+      {label}
+      {badge > 0 && <span className="rounded-full bg-amber-300 px-1.5 text-xs font-bold text-slate-900" aria-label={`${badge} waiting for your decision`}>{badge}</span>}
+    </Link>
   );
   return (
     <header className="bg-brand text-white">
@@ -21,7 +26,7 @@ export function Header() {
         <Link href="/" className="font-semibold tracking-tight">ExpenseCapture</Link>
         {profile && (
           <nav className="flex items-center gap-1" aria-label="Main">
-            {link("/dashboard", "Dashboard")}
+            {link("/dashboard", "Dashboard", waiting)}
             {link("/capture", "Capture Claim")}
             {(profile.role === "finance_officer" || profile.role === "finance_manager") && link("/policy", "Policy")}
           </nav>

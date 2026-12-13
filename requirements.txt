@@ -6,5 +6,4 @@ pypdf>=5
 python-docx>=1.1
 reportlab>=4
 pillow>=10
-imagehash>=4.3
 python-multipart>=0.0.9

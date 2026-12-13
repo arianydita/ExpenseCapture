@@ -126,7 +126,9 @@ def _fx(handler, today=date(2026, 12, 12), cache=None):
 
 def test_fx_v1_weekend_uses_returned_date_and_decimal_rounding():
     def h(req):
-        assert req.url.path == "/2026-11-08" and req.url.params["from"] == "SGD"
+        # old .app address is mapped to the documented v1 address, with base/symbols params
+        assert req.url.host == "api.frankfurter.dev" and req.url.path == "/v1/2026-11-08"
+        assert req.url.params["base"] == "SGD" and req.url.params["symbols"] == "IDR"
         return httpx.Response(200, json={"amount": 1.0, "base": "SGD", "date": "2026-11-06",
                                          "rates": {"IDR": 12270.4567}})
     fx, store = _fx(h)
@@ -160,6 +162,49 @@ def test_fx_same_currency_and_v2_parse():
     rate, d = parse_response([{"date": "2026-11-03", "base": "SGD", "quote": "IDR", "rate": 12270.1}], "SGD", "IDR")
     assert rate == Decimal("12270.1") and d == "2026-11-03"
     assert money(Decimal("1.005")) == Decimal("1.01")
+
+
+def test_fx_falls_back_to_eur_cross_rate_for_myr_idr():
+    """MYR->IDR: if the direct pair fails, compute EUR->IDR / EUR->MYR in code."""
+    calls = []
+
+    def h(req):
+        calls.append(dict(req.url.params))
+        if req.url.params.get("base") == "MYR":
+            return httpx.Response(404, json={"message": "not found"})
+        assert req.url.params["base"] == "EUR" and set(req.url.params["symbols"].split(",")) == {"MYR", "IDR"}
+        return httpx.Response(200, json={"amount": 1.0, "base": "EUR", "date": "2026-12-03",
+                                         "rates": {"MYR": 4.8, "IDR": 17760.0}})
+    fx, _ = _fx(h)
+    rate, d = fx.rate("2026-12-03", "MYR", "IDR")
+    assert rate == Decimal("3700") and d == "2026-12-03" and len(calls) == 2
+    assert fx.convert(Decimal("207.55"), "2026-12-03", "MYR", "IDR")["converted_amount"] == Decimal("767935.00")
+
+
+def test_fx_falls_back_to_v2_and_reports_reasons():
+    def h(req):
+        if req.url.path.startswith("/v2"):
+            assert req.url.params["quotes"] == "IDR" and req.url.params["date"] == "2026-12-03"
+            return httpx.Response(200, json=[{"date": "2026-12-03", "base": "MYR", "quote": "IDR", "rate": 3701.5}])
+        return httpx.Response(301)
+    fx, _ = _fx(h)
+    assert fx.rate("2026-12-03", "MYR", "IDR") == (Decimal("3701.5"), "2026-12-03")
+
+    fx_bad, _ = _fx(lambda req: httpx.Response(503))
+    with pytest.raises(FxUnavailable) as e:
+        fx_bad.rate("2026-12-03", "MYR", "IDR")
+    assert "HTTP 503" in str(e.value) and "MYR->IDR" in str(e.value)
+
+
+def test_fx_rejects_response_for_wrong_base():
+    """If a provider ignores the base parameter (returns EUR-based rates), never use that number."""
+    def h(req):
+        if req.url.params.get("base") == "MYR":
+            return httpx.Response(200, json={"base": "EUR", "date": "2026-12-03", "rates": {"IDR": 17760.0}})
+        return httpx.Response(503)
+    fx, _ = _fx(h)
+    with pytest.raises(FxUnavailable):
+        fx.rate("2026-12-03", "MYR", "IDR")
 
 
 # ---------- duplicates ----------

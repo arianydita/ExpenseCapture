@@ -60,9 +60,9 @@ def env(monkeypatch_module):
     rates = {"SGD": 12270.0, "MYR": 3700.0}
 
     def fx_handler(req):
-        frm, to = req.url.params["from"], req.url.params["to"]
+        frm, to = req.url.params["base"], req.url.params["symbols"]
         r = rates[frm] if to == "IDR" else (1 / rates[to] if frm == "IDR" else rates[frm] / rates[to])
-        on = req.url.path.strip("/")
+        on = req.url.path.rsplit("/", 1)[-1]
         d = date.fromisoformat(on)
         while d.weekday() >= 5:  # weekend -> previous Friday, like Frankfurter
             d -= timedelta(days=1)
@@ -261,3 +261,153 @@ def test_policy_change_two_person_rule(env):
     rules = {r["rule_key"]: r for r in active["rules"]}
     assert rules["hotel_cap.kepulauan_riau.B"]["params"]["amount"] == 1400000
     assert len(rules) == 67  # nothing silently dropped
+
+
+def test_draft_edit_pax_per_receipt_confirmations_and_charges(env):
+    c, u, fs = env["client"], env["users"], env["fs"]
+    t, m = u["traveller"], u["manager"]
+    start = (date.today() - timedelta(days=6)).isoformat()
+    end = (date.today() - timedelta(days=3)).isoformat()
+    claim = c.post("/api/claims", headers=H(t), json={
+        "purpose": "KL vendor visit", "trip_start": start, "trip_end": end, "destinations": ["kuala_lumpur"],
+        "report_currency": "IDR", "pax_count": 3,
+        "pax": [{"name": "Tari", "department": "Operations", "is_claimant": True},
+                {"name": "Budi", "department": "Sales"}, {"name": "Citra", "department": "Finance"}]}).json()
+    cid = claim["id"]
+
+    # receipt dated 2 days AFTER the trip, with service + tax + two "other" charge lines
+    from PIL import Image
+    buf = io.BytesIO(); Image.new("RGB", (70, 95), "white").save(buf, "JPEG"); jpg = buf.getvalue()
+    late_day = (date.today() - timedelta(days=1)).isoformat()
+    out = {"merchant": F("Ember & Oak Grill"), "date": F(late_day), "total": F(217.54), "currency": F("MYR"),
+           "tax": F(11.75), "service": F(17.8), "category": F("meals"),
+           "other_charges": [{"label": "Tourism tax", "amount": 10, "confidence": 0.9, "source_text": "10.00"},
+                             {"label": "Rounding", "amount": -0.01, "confidence": 0.8, "source_text": "-0.01"}],
+           "line_items": [{"description_en": "Ribeye", "description_original": None, "amount": 178, "confidence": 0.9}],
+           "language": "en", "quality": {"is_readable": True, "issues": []}}
+    env["idx"].get_llm = lambda: FakeLLM(out)
+    sig = c.post("/api/uploads/sign", headers=H(t), json={"claim_id": cid, "file_type": "jpg",
+                                                          "file_size": len(jpg), "file_name": "kl.jpg"}).json()
+    fs.STORAGE[("receipts", sig["path"])] = jpg
+    rid = sig["receipt_id"]
+    d = c.post(f"/api/receipts/{rid}/process", headers=H(t)).json()
+    r = d["receipts"][0]
+    assert r["fields"]["service"] == "17.8" and r["fields"]["tax"] == "11.75"
+    assert r["fields"]["others"] == "9.99" and "Rounding" in r["field_rows"]["others"]["source_text"]  # summed in code
+    assert not any(f["type"] == "total_mismatch" for f in d["flags"])          # 178+17.8+11.75+9.99 = 217.54
+    assert r["conversions"]["IDR"]["converted_amount"] == pytest.approx(217.54 * 3700, abs=0.01)
+    out_flag = next(f for f in d["flags"] if f["type"] == "date_outside_trip")
+    assert "after the trip ends" in out_flag["message"] and out_flag["severity"] == "blocker"
+    assert c.post(f"/api/flags/{out_flag['id']}/resolve", headers=H(t), json={}).status_code == 422  # cannot dismiss
+    assert c.post(f"/api/claims/{cid}/submit", headers=H(t)).status_code in (400, 409, 422)
+
+    # pax per receipt: only Tari + Budi were at this dinner
+    pax = {p["name"]: p["id"] for p in d["pax"]}
+    assert c.put(f"/api/receipts/{rid}/pax", headers=H(t), json={"pax_ids": [str(uuid.uuid4())]}).status_code == 422
+    d = c.put(f"/api/receipts/{rid}/pax", headers=H(t), json={"pax_ids": [pax["Tari"], pax["Budi"]]}).json()
+    assert set(d["receipts"][0]["pax_ids"]) == {pax["Tari"], pax["Budi"]}
+    # splits limited to those pax
+    assert c.put(f"/api/receipts/{rid}/splits", headers=H(t), json={"splits": [
+        {"pax_id": pax["Citra"], "percent": 100}]}).status_code == 422
+
+    # batch confirm, then un-confirm (still a draft)
+    d = c.post(f"/api/claims/{cid}/confirmations", headers=H(t), json={"items": [
+        {"receipt_id": rid, "field": "merchant", "confirmed": True},
+        {"receipt_id": rid, "field": "tax", "confirmed": True}]}).json()
+    rows = d["receipts"][0]["field_rows"]
+    assert rows["merchant"]["confirmed"] and rows["tax"]["confirmed"] and d["skipped"] == []
+    d = c.post(f"/api/claims/{cid}/confirmations", headers=H(t), json={"items": [
+        {"receipt_id": rid, "field": "merchant", "confirmed": False}]}).json()
+    assert d["receipts"][0]["field_rows"]["merchant"]["confirmed"] is False
+    assert c.post(f"/api/claims/{cid}/confirmations", headers=H(m), json={"items": [
+        {"receipt_id": rid, "field": "merchant", "confirmed": True}]}).status_code == 404
+
+    # edit claim details: extend the trip, change report currency, drop Citra
+    body = {"purpose": "KL vendor visit (extended)", "trip_start": start, "trip_end": late_day,
+            "destinations": ["kuala_lumpur"], "report_currency": "SGD",
+            "pax": [{"id": pax["Tari"], "name": "Tari W", "department": "Operations", "is_claimant": True},
+                    {"id": pax["Budi"], "name": "Budi", "department": "Sales"}]}
+    assert c.patch(f"/api/claims/{cid}", headers=H(m), json=body).status_code == 404
+    d = c.patch(f"/api/claims/{cid}", headers=H(t), json=body).json()
+    assert d["claim"]["report_currency"] == "SGD" and d["claim"]["pax_count"] == 2
+    assert {p["name"] for p in d["pax"]} == {"Tari W", "Budi"}
+    assert "SGD" in d["receipts"][0]["conversions"]                              # reconverted
+    assert not any(f["type"] == "date_outside_trip" for f in d["flags"])        # now inside the trip
+    # down to a single traveller: pax list cleared, receipt pax reset
+    d = c.patch(f"/api/claims/{cid}", headers=H(t), json={**body, "pax": []}).json()
+    assert d["claim"]["pax_count"] == 1 and d["pax"] == [] and not d["receipts"][0]["pax_ids"]
+
+    csv_r = c.get(f"/api/claims/{cid}/export?format=csv", headers=H(t)).text
+    assert "tax,service,others" in csv_r and "9.99" in csv_r
+
+
+def test_delete_cancel_and_withdraw_claims(env):
+    c, u, fs = env["client"], env["users"], env["fs"]
+    t, m = u["traveller"], u["manager"]
+    start = (date.today() - timedelta(days=4)).isoformat()
+    end = (date.today() - timedelta(days=2)).isoformat()
+    from PIL import Image
+    buf = io.BytesIO(); Image.new("RGB", (64, 64), "white").save(buf, "JPEG"); jpg = buf.getvalue()
+    clean = {"merchant": F("Kopi & Crumb"), "date": F(end), "total": F(20.0), "currency": F("SGD"),
+             "tax": F(None, 0.95), "category": F("meals"),
+             "line_items": [{"description_en": "Coffee", "description_original": None, "amount": 20, "confidence": 0.95}],
+             "language": "en", "quality": {"is_readable": True, "issues": []}}
+    env["idx"].get_llm = lambda: FakeLLM(clean)
+
+    def new_claim(name):
+        cl = c.post("/api/claims", headers=H(t), json={"purpose": name, "trip_start": start, "trip_end": end,
+                                                       "destinations": ["singapore"], "report_currency": "SGD",
+                                                       "pax_count": 1}).json()
+        sig = c.post("/api/uploads/sign", headers=H(t), json={"claim_id": cl["id"], "file_type": "jpg",
+                                                              "file_size": len(jpg), "file_name": "a.jpg"}).json()
+        fs.STORAGE[("receipts", sig["path"])] = jpg
+        c.post(f"/api/receipts/{sig['receipt_id']}/process", headers=H(t))
+        return cl["id"], sig["path"]
+
+    # 1) never submitted -> deleted with its receipt image
+    cid, path = new_claim("Mistake")
+    assert c.delete(f"/api/claims/{cid}", headers=H(m)).status_code == 404          # not visible / not owner
+    assert c.delete(f"/api/claims/{cid}", headers=H(t)).json() == {"result": "deleted"}
+    assert c.get(f"/api/claims/{cid}", headers=H(t)).status_code == 404
+    assert ("receipts", path) not in fs.STORAGE
+
+    # 2) submitted -> withdrawn back to draft (only before the manager decides)
+    cid, _ = new_claim("Withdraw me")
+    assert c.post(f"/api/claims/{cid}/withdraw", headers=H(t)).status_code == 409    # still a draft
+    assert c.post(f"/api/claims/{cid}/submit", headers=H(t)).json()["claim"]["status"] == "submitted"
+    assert c.delete(f"/api/claims/{cid}", headers=H(t)).status_code == 409          # submitted: withdraw first
+    assert c.post(f"/api/claims/{cid}/withdraw", headers=H(m)).status_code == 403   # only the owner
+    w = c.post(f"/api/claims/{cid}/withdraw", headers=H(t)).json()
+    assert w["claim"]["status"] == "draft" and w["claim"]["total_idr"] is None
+
+    # withdrawn claims were in the approval chain: they can be cancelled, never deleted
+    assert w["claim"]["ever_submitted"] is True
+    cid_w2, _ = new_claim("Withdraw then remove")
+    c.post(f"/api/claims/{cid_w2}/submit", headers=H(t)); c.post(f"/api/claims/{cid_w2}/withdraw", headers=H(t))
+    assert c.delete(f"/api/claims/{cid_w2}", headers=H(t)).json() == {"result": "cancelled"}
+
+    # 3) returned for correction (has approval history) -> cancelled, record kept
+    c.post(f"/api/claims/{cid}/submit", headers=H(t))
+    assert c.post(f"/api/claims/{cid}/decision", headers=H(m), json={"decision": "returned"}).status_code == 400  # comment
+    c.post(f"/api/claims/{cid}/decision", headers=H(m), json={"decision": "returned", "comment": "Wrong trip"})
+    assert c.delete(f"/api/claims/{cid}", headers=H(t)).json() == {"result": "cancelled"}
+    d = c.get(f"/api/claims/{cid}", headers=H(t)).json()
+    assert d["claim"]["status"] == "cancelled" and len(d["approvals"]) == 1
+    assert c.delete(f"/api/claims/{cid}", headers=H(t)).status_code == 409          # no longer a draft
+    assert c.post(f"/api/claims/{cid}/submit", headers=H(t)).status_code == 409
+
+    # 4) rejected permanently -> final, read-only, cannot be deleted or resubmitted
+    cid, _ = new_claim("Personal dinner")
+    c.post(f"/api/claims/{cid}/submit", headers=H(t))
+    d = c.post(f"/api/claims/{cid}/decision", headers=H(m), json={"decision": "rejected", "comment": "Not business"}).json()
+    assert d["claim"]["status"] == "rejected" and d["approvals"][-1]["decision"] == "rejected"
+    assert c.delete(f"/api/claims/{cid}", headers=H(t)).status_code == 409
+    assert c.post(f"/api/claims/{cid}/withdraw", headers=H(t)).status_code == 409
+    assert c.post(f"/api/claims/{cid}/submit", headers=H(t)).status_code == 409
+
+    # dashboard: Monday-Sunday weeks and months split by category, cancelled claims left out
+    s = c.get("/api/dashboard/summary", headers=H(t)).json()
+    for w in s["by_week"]:
+        assert date.fromisoformat(w["week_start"]).weekday() == 0 and date.fromisoformat(w["week_end"]).weekday() == 6
+        assert abs(sum(float(v) for v in w["by_category"].values()) - float(w["total"])) < 0.01
+    assert s["by_month"] and all(len(m["month"]) == 7 for m in s["by_month"])

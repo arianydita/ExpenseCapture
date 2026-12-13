@@ -49,15 +49,29 @@ def sha256(data: bytes) -> str:
 
 
 def perceptual_hash(data: bytes, file_type: str) -> str | None:
+    """256-bit difference hash (16x16 dHash, 10% border cropped, contrast-normalised) as 64 hex chars,
+    computed with Pillow only. It is only trusted to spot the SAME image uploaded again (re-saved or
+    re-compressed: distance ~0). Two photos of different receipts can look alike at this scale, so
+    re-photographed duplicates are caught by the merchant + date + total rule instead.
+    (Replaces imagehash, which pulled ~165 MB of numpy/scipy into the serverless bundle.)"""
     if file_type == "pdf":
         return None
     try:
-        import imagehash
-        from PIL import Image
+        from PIL import Image, ImageOps
 
+        n = 16
         with Image.open(io.BytesIO(data)) as im:
-            im.load()
-            return str(imagehash.phash(im))
+            im = ImageOps.exif_transpose(im).convert("L")
+            w, h = im.size
+            im = im.crop((w // 10, h // 10, w - w // 10, h - h // 10))
+            im = ImageOps.autocontrast(im, cutoff=2).resize((n + 1, n), Image.Resampling.LANCZOS)
+            px = im.tobytes()
+        bits = 0
+        for row in range(n):
+            for col in range(n):
+                i = row * (n + 1) + col
+                bits = (bits << 1) | (px[i] > px[i + 1])
+        return f"{bits:0{n * n // 4}x}"
     except Exception:  # noqa: BLE001 - corrupt images are handled by extraction quality flags
         return None
 

@@ -28,7 +28,7 @@ try:
     from .lib.places import PLACES, countries_for
     from .lib.policy_converter import convert_document, parse_document
     from .lib.policy_engine import evaluate
-    from .lib.postprocess import calibrate, receipt_flags, validate_field_value
+    from .lib.postprocess import calibrate, date_outside_trip, receipt_flags, validate_field_value
     from .lib.qa import answer, parse_question
     from .lib.rule_types import validate_params
     from .lib import schemas as S
@@ -44,7 +44,7 @@ except ImportError:  # Vercel runs api/index.py as a top-level module
     from lib.places import PLACES, countries_for  # type: ignore
     from lib.policy_converter import convert_document, parse_document  # type: ignore
     from lib.policy_engine import evaluate  # type: ignore
-    from lib.postprocess import calibrate, receipt_flags, validate_field_value  # type: ignore
+    from lib.postprocess import calibrate, date_outside_trip, receipt_flags, validate_field_value  # type: ignore
     from lib.qa import answer, parse_question  # type: ignore
     from lib.rule_types import validate_params  # type: ignore
     from lib import schemas as S  # type: ignore
@@ -200,9 +200,13 @@ def convert_receipt(svc: dbm.Rest, fx: Fx, claim: dict, rec: dict) -> bool:
             rows.append({"receipt_id": rec["id"], "target": target, "rate": str(c["rate"]),
                          "rate_date": c["rate_date"], "source": c["source"],
                          "converted_amount": str(c["converted_amount"])})
-    except FxUnavailable:
+    except FxUnavailable as e:
+        log.warning("fx unavailable for receipt %s: %s", rec["id"], e)
+        svc.update("receipts", {"id": f"eq.{rec['id']}"}, {"error": f"fx: {e}"[:300]})
         return False
     svc.insert("receipt_conversions", rows)
+    if (rec.get("error") or "").startswith("fx:"):
+        svc.update("receipts", {"id": f"eq.{rec['id']}"}, {"error": None})
     return True
 
 
@@ -225,8 +229,15 @@ def recompute_flags(svc: dbm.Rest, claim: dict, fx: Fx | None = None) -> list[di
             new.append({**fl, "receipt_id": r["id"]})
         f = r["fields"]
         if f.get("date") and f.get("total") and f.get("currency") and not r["conversions"]:
+            err = r.get("error") or ""
+            why = err[3:].strip() if err.startswith("fx:") else ""
             new.append({"type": "fx_unavailable", "receipt_id": r["id"], "field": "total", "severity": "blocker",
-                        "message": "Exchange rate unavailable. Retry conversion before submitting (§9.6)."})
+                        "message": f"Exchange rate unavailable for {f['currency']} on {f['date']}"
+                                   f"{' (' + why + ')' if why else ''}. Retry conversion before submitting (§9.6)."})
+        out = date_outside_trip(f.get("date"), date.fromisoformat(str(claim["trip_start"])),
+                                date.fromisoformat(str(claim["trip_end"])))
+        if out:
+            new.append({**out, "receipt_id": r["id"]})
     dups = find_duplicates([{"id": r["id"], "sha256": r.get("sha256"), "phash": r.get("perceptual_hash"),
                              "merchant": r["fields"].get("merchant"), "date": r["fields"].get("date"),
                              "total": r["fields"].get("total")} for r in recs])
@@ -241,6 +252,7 @@ def recompute_flags(svc: dbm.Rest, claim: dict, fx: Fx | None = None) -> list[di
         facts = [{"id": r["id"], "category": r["fields"].get("category"), "date": r["fields"].get("date"),
                   "total": Decimal(r["fields"]["total"]) if r["fields"].get("total") else None,
                   "currency": r["fields"].get("currency"), "merchant": r["fields"].get("merchant"),
+                  "pax_n": len(r.get("pax_ids") or []) or max(1, int(claim.get("pax_count") or 1)),
                   "texts": [t for i in r["line_items"] for t in (i.get("description_en"), i.get("description_original")) if t]}
                  for r in recs if r["status"] == "done"]
         for fl in evaluate(claim, owner["grade"] if owner else "C", facts, rules, conv):
@@ -422,7 +434,7 @@ def edit_field(receipt_id: str, body: S.FieldEdit, c: Ctx = Depends(ctx)):
     if not row:
         raise HTTPException(409, "Receipt has not been processed yet")
     if body.confirm_only:
-        if row["value"] in (None, "") and body.field != "tax":
+        if row["value"] in (None, "") and body.field not in S.OPTIONAL_AMOUNTS:
             raise HTTPException(422, "Enter a value before confirming")
         values = {"confirmed": True, "edited_by": c.uid, "edited_at": _now()}
     else:
@@ -486,6 +498,7 @@ def delete_receipt(receipt_id: str, c: Ctx = Depends(ctx)):
         raise HTTPException(404, "Receipt not found")
     claim = get_claim(c, rec["claim_id"], owner=True, draft=True)
     c.svc.delete("receipts", {"id": f"eq.{receipt_id}"})
+    _remove_files(c, [rec["file_path"]])
     audit(c, "receipt.delete", "receipts", receipt_id, before={"file_path": rec["file_path"]})
     recompute_flags(c.svc, claim)
     return claim_detail(claim["id"], c)
@@ -499,8 +512,11 @@ def set_splits(receipt_id: str, body: S.SplitsIn, c: Ctx = Depends(ctx)):
         raise HTTPException(404, "Receipt not found")
     claim = get_claim(c, rec["claim_id"], owner=True, draft=True)
     pax_ids = {p["id"] for p in c.svc.select("claim_pax", {"claim_id": f"eq.{claim['id']}", "select": "id"})}
+    rec_full = c.svc.one("receipts", {"id": f"eq.{receipt_id}", "select": "pax_ids"})
+    if rec_full and rec_full.get("pax_ids"):
+        pax_ids &= set(rec_full["pax_ids"])
     if any(s.pax_id not in pax_ids for s in body.splits):
-        raise HTTPException(422, "Splits must reference pax on this claim")
+        raise HTTPException(422, "Splits must reference pax on this receipt")
     if any((s.percent is None) == (s.amount is None) for s in body.splits):
         raise HTTPException(422, "Each split needs either a percent or an amount")
     if body.splits and all(s.percent is not None for s in body.splits):
@@ -522,9 +538,149 @@ def resolve_flag(flag_id: str, body: S.FlagResolve, c: Ctx = Depends(ctx)):
     get_claim(c, flag["claim_id"], owner=True, draft=True)
     if flag["type"] in ("missing_field", "fx_unavailable", "low_confidence"):
         raise HTTPException(422, "Fix this by entering or confirming the value, not by dismissing it")
+    if flag["type"] == "date_outside_trip":
+        raise HTTPException(422, "Receipts must be dated within the trip. Correct the date, change the trip dates, "
+                                 "or remove the receipt.")
     c.svc.update("flags", {"id": f"eq.{flag_id}"}, {"resolved": True, "resolved_by": c.uid})
     audit(c, "flag.resolve", "flags", flag_id, after={"note": clean_text(body.note, 300)})
     return {"ok": True}
+
+
+@app.patch("/api/claims/{claim_id}")
+def update_claim(claim_id: str, body: S.ClaimUpdate, c: Ctx = Depends(ctx)):
+    """Edit trip details and pax while the claim is a draft."""
+    limit(c, "write")
+    claim = get_claim(c, claim_id, owner=True, draft=True)
+    if body.trip_end < body.trip_start:
+        raise HTTPException(422, "Trip end must be on or after trip start")
+    if body.trip_start > date.today():
+        raise HTTPException(422, "Claims are for trips that have started")
+    try:
+        countries = countries_for(body.destinations)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    existing = {p["id"]: p for p in c.svc.select("claim_pax", {"claim_id": f"eq.{claim_id}", "select": "*"})}
+    if any(p.id and p.id not in existing for p in body.pax):
+        raise HTTPException(422, "Unknown pax on this claim")
+    keep_rows = body.pax if len(body.pax) > 1 else []  # a single traveller needs no pax list (§3.9)
+    keep_ids = {p.id for p in keep_rows if p.id}
+    for pid in set(existing) - keep_ids:
+        c.svc.delete("claim_pax", {"id": f"eq.{pid}"})  # their split shares cascade
+    for p in keep_rows:
+        row = {"name": clean_text(p.name, 120), "department": clean_text(p.department, 120),
+               "is_claimant": p.is_claimant}
+        if p.id:
+            c.svc.update("claim_pax", {"id": f"eq.{p.id}"}, row)
+        else:
+            c.svc.insert("claim_pax", {**row, "claim_id": claim_id})
+    for r in c.svc.select("receipts", {"claim_id": f"eq.{claim_id}", "select": "id,pax_ids"}):
+        if r.get("pax_ids"):
+            left = [i for i in r["pax_ids"] if i in keep_ids]
+            c.svc.update("receipts", {"id": f"eq.{r['id']}"}, {"pax_ids": left or None})
+    values = {"purpose": clean_text(body.purpose, 500), "trip_start": body.trip_start.isoformat(),
+              "trip_end": body.trip_end.isoformat(), "destinations": body.destinations, "countries": countries,
+              "report_currency": body.report_currency, "pax_count": max(1, len(keep_rows))}
+    updated = c.svc.update("claims", {"id": f"eq.{claim_id}"}, values)[0]
+    audit(c, "claim.update", "claims", claim_id, before={k: claim.get(k) for k in values}, after=values)
+    fx = make_fx(c.svc)
+    if claim["report_currency"] != body.report_currency:
+        for r in load_receipts(c.svc, claim_id):
+            convert_receipt(c.svc, fx, updated, r)
+    recompute_flags(c.svc, updated, fx)
+    return claim_detail(claim_id, c)
+
+
+@app.put("/api/receipts/{receipt_id}/pax")
+def set_receipt_pax(receipt_id: str, body: S.ReceiptPaxIn, c: Ctx = Depends(ctx)):
+    """Which of the claim's pax this receipt covers (e.g. a dinner for 2 of the 4 travellers)."""
+    limit(c, "write")
+    need_uuid(receipt_id)
+    rec = c.svc.one("receipts", {"id": f"eq.{receipt_id}", "select": "id,claim_id"})
+    if not rec:
+        raise HTTPException(404, "Receipt not found")
+    claim = get_claim(c, rec["claim_id"], owner=True, draft=True)
+    all_ids = [p["id"] for p in c.svc.select("claim_pax", {"claim_id": f"eq.{claim['id']}", "select": "id"})]
+    wanted = list(dict.fromkeys(body.pax_ids))
+    if not all_ids:
+        raise HTTPException(422, "Add pax to the claim first (Edit details)")
+    if any(i not in all_ids for i in wanted):
+        raise HTTPException(422, "Pax must be on this claim")
+    c.svc.update("receipts", {"id": f"eq.{receipt_id}"},
+                 {"pax_ids": None if set(wanted) == set(all_ids) else wanted})
+    for sh in c.svc.select("split_shares", {"receipt_id": f"eq.{receipt_id}", "select": "id,pax_id"}):
+        if sh["pax_id"] not in wanted:
+            c.svc.delete("split_shares", {"id": f"eq.{sh['id']}"})
+    audit(c, "receipt.pax", "receipts", receipt_id, after={"pax_ids": wanted})
+    recompute_flags(c.svc, claim)
+    return claim_detail(claim["id"], c)
+
+
+@app.post("/api/claims/{claim_id}/confirmations")
+def set_confirmations(claim_id: str, body: S.ConfirmationsIn, c: Ctx = Depends(ctx)):
+    """Confirm or un-confirm several values at once while the claim is a draft."""
+    limit(c, "write")
+    claim = get_claim(c, claim_id, owner=True, draft=True)
+    recs = {r["id"]: r for r in load_receipts(c.svc, claim_id)}
+    skipped = []
+    for it in body.items:
+        r = recs.get(it.receipt_id)
+        row = r["field_rows"].get(it.field) if r else None
+        if not row:
+            raise HTTPException(404, "Receipt or field not found on this claim")
+        if it.confirmed and row["value"] in (None, "") and it.field not in S.OPTIONAL_AMOUNTS:
+            skipped.append(f"{it.field} on {r['fields'].get('merchant') or 'a receipt'} is empty: enter it first")
+            continue
+        if bool(row["confirmed"]) != it.confirmed:
+            c.svc.update("receipt_fields", {"id": f"eq.{row['id']}"},
+                         {"confirmed": it.confirmed, "edited_by": c.uid, "edited_at": _now()})
+    audit(c, "receipt_field.confirm", "claims", claim_id, after={"items": [i.model_dump() for i in body.items]})
+    recompute_flags(c.svc, claim)
+    out = claim_detail(claim_id, c)
+    out["skipped"] = skipped
+    return out
+
+
+def _remove_files(c: Ctx, paths: list[str]) -> None:
+    """Best effort: a stray image must not block deleting the claim record."""
+    try:
+        c.svc.remove("receipts", [p for p in paths if p])
+    except dbm.DbError as e:
+        log.warning("could not remove receipt files: %s", e)
+
+
+@app.delete("/api/claims/{claim_id}")
+def delete_claim(claim_id: str, c: Ctx = Depends(ctx)):
+    """Owner only, draft only. Never submitted -> deleted with its receipts and images.
+    Ever submitted (withdrawn or returned for correction) -> cancelled and kept for the audit trail."""
+    limit(c, "write")
+    claim = get_claim(c, claim_id, owner=True, draft=True)
+    history = c.svc.select("approvals", {"claim_id": f"eq.{claim_id}", "select": "id", "limit": "1"})
+    if history or claim.get("ever_submitted"):   # once in the approval chain, never deleted - only cancelled
+        c.svc.update("claims", {"id": f"eq.{claim_id}", "status": "eq.draft"},
+                     {"status": "cancelled", "cancelled_at": _now()})
+        audit(c, "claim.cancel", "claims", claim_id, before={"status": "draft"}, after={"status": "cancelled"})
+        return {"result": "cancelled"}
+    files = [r["file_path"] for r in c.svc.select("receipts", {"claim_id": f"eq.{claim_id}", "select": "file_path"})]
+    c.svc.delete("claims", {"id": f"eq.{claim_id}", "status": "eq.draft"})  # receipts, flags, pax... cascade
+    _remove_files(c, files)
+    audit(c, "claim.delete", "claims", claim_id, before={"purpose": claim["purpose"], "receipts": len(files)})
+    return {"result": "deleted"}
+
+
+@app.post("/api/claims/{claim_id}/withdraw")
+def withdraw_claim(claim_id: str, c: Ctx = Depends(ctx)):
+    """Owner pulls a submitted claim back to draft before the manager has decided."""
+    limit(c, "write")
+    claim = get_claim(c, claim_id, owner=True)
+    if claim["status"] != "submitted":
+        raise HTTPException(409, "Only claims still waiting for the manager can be withdrawn")
+    rows = c.svc.update("claims", {"id": f"eq.{claim_id}", "status": "eq.submitted"},
+                        {"status": "draft", "submitted_at": None, "total_idr": None, "total_report": None,
+                         "needs_division_head": None, "policy_version_id": None})
+    if not rows:
+        raise HTTPException(409, "The manager has just acted on this claim. Refresh the page.")
+    audit(c, "claim.withdraw", "claims", claim_id, before={"status": "submitted"}, after={"status": "draft"})
+    return claim_detail(claim_id, c)
 
 
 # ---------------- submit & approve ----------------
@@ -573,6 +729,8 @@ def export(claim_id: str, format: str = "csv", c: Ctx = Depends(ctx)):
         r["shares"] = [{"name": pax[s["pax_id"]]["name"], "department": pax[s["pax_id"]]["department"],
                         "share": f"{s['percent']}%" if s["percent"] is not None else s["amount"]}
                        for s in r["splits"] if s["pax_id"] in pax]
+        on = r.get("pax_ids") or list(pax)
+        r["pax_names"] = [f"{pax[i]['name']} ({pax[i]['department']})" for i in on if i in pax]
     claim = {**d["claim"], "policy_version_no": d["policy_version_no"]}
     name = f"claim-{claim_id[:8]}"
     if format == "csv":
@@ -585,21 +743,34 @@ def export(claim_id: str, format: str = "csv", c: Ctx = Depends(ctx)):
 # ---------------- dashboard & Q&A ----------------
 @app.get("/api/dashboard/summary")
 def summary(c: Ctx = Depends(ctx)):
+    """Spending in IDR by category, by week (Monday-Sunday) and by month, each split by category.
+    Sums are done here in Decimal; the browser only draws them."""
+    from datetime import timedelta
+
     facts = c.usr.select("v_receipt_facts", {"select": "*"})  # RLS-scoped
     by_cat: dict[str, Decimal] = {}
-    by_week: dict[str, Decimal] = {}
+    weeks: dict[date, dict[str, Decimal]] = {}
+    months: dict[str, dict[str, Decimal]] = {}
     for f in facts:
-        if f.get("total_idr") is None or not f.get("receipt_date"):
+        if f.get("total_idr") is None or not f.get("receipt_date") or f.get("claim_status") == "cancelled":
             continue
         amt = Decimal(str(f["total_idr"]))
         cat = f.get("category") or "other"
+        d = date.fromisoformat(f["receipt_date"])
         by_cat[cat] = by_cat.get(cat, Decimal(0)) + amt
-        y, w, _ = date.fromisoformat(f["receipt_date"]).isocalendar()
-        wk = f"{y}-W{w:02d}"
-        by_week[wk] = by_week.get(wk, Decimal(0)) + amt
+        monday = d - timedelta(days=d.weekday())
+        weeks.setdefault(monday, {})[cat] = weeks.setdefault(monday, {}).get(cat, Decimal(0)) + amt
+        mk = f"{d.year}-{d.month:02d}"
+        months.setdefault(mk, {})[cat] = months.setdefault(mk, {}).get(cat, Decimal(0)) + amt
+
+    def split(cats: dict[str, Decimal]) -> dict:
+        return {"total": str(sum(cats.values(), Decimal(0))), "by_category": {k: str(v) for k, v in sorted(cats.items())}}
+
     return {"currency": "IDR",
             "by_category": [{"category": k, "total": str(v)} for k, v in sorted(by_cat.items())],
-            "by_week": [{"week": k, "total": str(v)} for k, v in sorted(by_week.items())]}
+            "by_week": [{"week_start": m.isoformat(), "week_end": (m + timedelta(days=6)).isoformat(), **split(v)}
+                        for m, v in sorted(weeks.items())],
+            "by_month": [{"month": k, **split(v)} for k, v in sorted(months.items())]}
 
 
 @app.post("/api/ask")
@@ -773,6 +944,8 @@ def list_change_requests(c: Ctx = Depends(ctx)):
 def decide_change(cr_id: str, body: S.DecisionIn, c: Ctx = Depends(ctx)):
     need_role(c, "finance_manager")
     need_uuid(cr_id)
+    if body.decision == "returned":
+        raise HTTPException(422, "Policy changes are approved or rejected")
     return c.svc.rpc("decide_policy_change", {"p_cr": cr_id, "p_actor": c.uid, "p_decision": body.decision,
                                               "p_comment": clean_text(body.comment, 1000)})
 

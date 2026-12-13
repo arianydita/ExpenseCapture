@@ -1,0 +1,11 @@
+file,city,category,merchant,date,currency,subtotal,tax,total,tests
+SG-01_hawker_meal.jpg,Singapore,meals,Ah Huat Hawker #02-17,2026-11-14,SGD,14.30,,14.30,Currency shown only as '$' (must infer SGD from address); no tax line; DD/MM/YYYY date
+SG-02_cafe_breakfast.jpg,Singapore,meals,Kopi & Crumb Pte. Ltd.,2026-11-15,SGD,37.70,3.73,45.20,Service charge + GST; 'S$' label; tax should be GST 9% only (service charge is not tax)
+SG-03_hotel_folio_2nights.jpg,Singapore,lodging,The Lantern Quay Hotel,2026-11-16,SGD,462.00,41.58,503.58,Hotel cap x nights (2); breakfast included; payment line is negative (must not be read as total)
+SG-04_ride_airport_to_hotel.jpg,Singapore,transport,ZipRide,2026-11-14,SGD,26.00,,26.00,Clean digital receipt (high confidence expected); transport cap
+SG-05_tourist_esim.jpg,Singapore,communication,Merlion Mobile Pte. Ltd.,2026-11-14,SGD,13.76,1.24,15.00,GST-inclusive price (tax already inside total); ISO date; communication category
+KL-01_mamak_lunch.jpg,Kuala Lumpur,meals,Restoran Nasi Kandar Seri Bayu,2026-12-02,MYR,24.40,1.46,25.85,Malay labels (Tarikh/Jumlah/Tunai) -> English translation; SST 6%; cash rounding line
+KL-02_dinner_with_beer.jpg,Kuala Lumpur,meals,Ember & Oak Grill Sdn. Bhd.,2026-12-03,MYR,195.80,11.75,207.55,Alcohol line -> blocked-item flag; Pax 2 -> pax names/departments required; meal per diem
+KL-03_hotel_folio_3nights.jpg,Kuala Lumpur,lodging,Hotel Seri Cempaka,2026-12-04,MYR,954.00,73.92,1027.92,Hotel cap x 3 nights; breakfast NOT included (meal allowance applies); tourism tax line
+KL-04_ride_klia_to_hotel.jpg,Kuala Lumpur,transport,JalanGo,2026-12-01,MYR,78.60,,78.60,Clean digital receipt; transport cap; toll included in fare
+KL-05_convenience_blurry.jpg,Kuala Lumpur,other,Serbaneka 24,2026-12-02,MYR,43.10,,43.10,Blurry + tilted photo -> quality/low-confidence flags; 2-digit year date; mixed items (meal + phone top-up); no currency symbol

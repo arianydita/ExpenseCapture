@@ -29,6 +29,11 @@ FIELD RULES
 - currency: ISO 4217. "Rp"/"IDR" -> IDR, "S$"/"SGD" -> SGD, "RM"/"MYR" -> MYR.
   A bare "$" is ambiguous: use country evidence on the receipt, otherwise null, confidence <= 0.3.
 - tax: printed tax/GST/SST/PPN amount; if not shown, null (not 0), reason "not shown".
+- service: printed service charge amount; if not shown, null (not 0), reason "not shown".
+- other_charges: every OTHER printed charge line that is not an item, tax or service charge
+  (e.g. rounding, tourism tax, surcharge, delivery fee, discount as a negative number).
+  One entry per printed line with its label and amount exactly as printed. Empty list if none.
+  Do NOT add them up.
 - category: meals | lodging | transport | communication | other. If unsure, "other", confidence <= 0.6.
 - line_items: description_en (English) and description_original (null if already English).
 
@@ -49,9 +54,15 @@ _FN = {"type": "object", "required": ["value", "confidence", "source_text", "rea
                       "source_text": {"type": ["string", "null"]}, "reason": {"type": ["string", "null"]}}}
 RECEIPT_SCHEMA = {
     "type": "object",
-    "required": ["merchant", "date", "total", "currency", "tax", "category", "line_items", "language", "quality"],
+    "required": ["merchant", "date", "total", "currency", "tax", "service", "other_charges", "category",
+                 "line_items", "language", "quality"],
     "properties": {
-        "merchant": _FS, "date": _FS, "total": _FN, "currency": _FS, "tax": _FN, "category": _FS,
+        "merchant": _FS, "date": _FS, "total": _FN, "currency": _FS, "tax": _FN, "service": _FN, "category": _FS,
+        "other_charges": {"type": "array", "items": {
+            "type": "object", "required": ["label", "amount", "confidence", "source_text"],
+            "properties": {"label": {"type": ["string", "null"]}, "amount": {"type": ["number", "null"]},
+                           "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+                           "source_text": {"type": ["string", "null"]}}}},
         "line_items": {"type": "array", "items": {
             "type": "object", "required": ["description_en", "description_original", "amount", "confidence"],
             "properties": {"description_en": {"type": ["string", "null"]},
@@ -73,8 +84,8 @@ def unreadable(reason: str) -> ReceiptExtraction:
     """Used when no model is available or the model failed: every field empty, nothing guessed."""
     f = {"value": None, "confidence": 0.0, "source_text": None, "reason": reason}
     return ReceiptExtraction.model_validate({
-        "merchant": f, "date": f, "total": f, "currency": f, "tax": f, "category": f,
-        "line_items": [], "language": "en", "quality": {"is_readable": False, "issues": []}})
+        "merchant": f, "date": f, "total": f, "currency": f, "tax": f, "service": f, "other_charges": [],
+        "category": f, "line_items": [], "language": "en", "quality": {"is_readable": False, "issues": []}})
 
 
 def _pdf_text(data: bytes) -> str:

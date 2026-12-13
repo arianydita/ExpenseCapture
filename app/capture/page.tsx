@@ -32,6 +32,7 @@ function Capture() {
   const [claimId, setClaimId] = useState<string | null>(null);
   const [count, setCount] = useState(0);
   const [cards, setCards] = useState<Card[]>([]);
+  const [dragging, setDragging] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }); }, [msgs, cards]);
@@ -71,7 +72,7 @@ function Capture() {
     } catch (e: any) { setError(e.message); }
   }
 
-  async function handleFiles(list: FileList | null) {
+  async function handleFiles(list: FileList | File[] | null) {
     if (!list || !claimId) return;
     setError(null);
     const files = Array.from(list);
@@ -220,9 +221,14 @@ function Capture() {
           </div>
         )}
         {step === "upload" && (
-          <div>
-            <label htmlFor="files" className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 px-6 py-10 text-center hover:border-brand focus-within:border-brand">
-              <span className="font-medium">Choose up to {Math.min(MAX_BATCH, MAX_CLAIM - count)} receipts</span>
+          <div
+            onDragEnter={(e) => { e.preventDefault(); setDragging(true); }}
+            onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setDragging(true); }}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
+            onDrop={(e) => { e.preventDefault(); setDragging(false); handleFiles(Array.from(e.dataTransfer.files)); }}>
+            <label htmlFor="files" className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-10 text-center transition-colors focus-within:border-brand ${dragging ? "border-brand bg-sky-50" : "border-slate-300 hover:border-brand"}`}>
+              <span aria-hidden className="mb-2 text-3xl">{dragging ? "📥" : "🧾"}</span>
+              <span className="font-medium">{dragging ? "Drop receipts here" : `Drag receipts here, or click to choose (up to ${Math.min(MAX_BATCH, MAX_CLAIM - count)})`}</span>
               <span className="mt-1 text-sm text-slate-600">JPG, PNG or PDF · max 1 MB each · {count} of {MAX_CLAIM} used</span>
               <input id="files" type="file" multiple accept="image/jpeg,image/png,application/pdf" className="sr-only"
                 onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />

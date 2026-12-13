@@ -18,6 +18,7 @@ export function ConfidenceBadge({ level, confirmed }: { level: Level; confirmed?
 const FLAG_LABEL: Record<string, string> = {
   duplicate: "Duplicate", unreadable: "Unreadable", missing_field: "Missing", total_mismatch: "Total mismatch",
   low_confidence: "Low confidence", policy_violation: "Policy", late_claim: "Late", fx_unavailable: "Rate unavailable",
+  date_outside_trip: "Date outside trip",
 };
 
 export function FlagChip({ flag }: { flag: Flag }) {
@@ -32,7 +33,8 @@ export function FlagChip({ flag }: { flag: Flag }) {
 }
 
 export function StatusChip({ status }: { status: Claim["status"] }) {
-  const style = status === "approved" ? "bg-emerald-50 text-emerald-800" : status === "draft" ? "bg-slate-100 text-slate-700" : "bg-sky-50 text-sky-800";
+  const style = status === "approved" ? "bg-emerald-50 text-emerald-800" : status === "draft" ? "bg-slate-100 text-slate-700"
+    : status === "cancelled" ? "bg-slate-100 text-slate-500 line-through" : "bg-sky-50 text-sky-800";
   return <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${style}`}>{STATUS_LABEL[status]}</span>;
 }
 

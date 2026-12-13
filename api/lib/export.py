@@ -7,8 +7,9 @@ from xml.sax.saxutils import escape
 
 from .security import csv_safe
 
-COLUMNS = ["receipt_id", "merchant", "date", "category", "original_amount", "currency", "rate", "rate_date",
-           "rate_source", "converted_amount", "report_currency", "amount_idr", "flags", "pax_shares"]
+COLUMNS = ["receipt_id", "merchant", "date", "category", "original_amount", "currency", "tax", "service", "others",
+           "rate", "rate_date", "rate_source", "converted_amount", "report_currency", "amount_idr", "pax",
+           "flags", "pax_shares"]
 
 
 def rows_for(claim: dict, receipts: list[dict]) -> list[dict]:
@@ -20,6 +21,8 @@ def rows_for(claim: dict, receipts: list[dict]) -> list[dict]:
         out.append({
             "receipt_id": r["id"], "merchant": f.get("merchant"), "date": f.get("date"),
             "category": f.get("category"), "original_amount": f.get("total"), "currency": f.get("currency"),
+            "tax": f.get("tax"), "service": f.get("service"), "others": f.get("others"),
+            "pax": "; ".join(r.get("pax_names") or []),
             "rate": conv.get("rate"), "rate_date": conv.get("rate_date"), "rate_source": conv.get("source"),
             "converted_amount": conv.get("converted_amount"), "report_currency": claim["report_currency"],
             "amount_idr": idr.get("converted_amount"),
@@ -61,14 +64,16 @@ def to_pdf(claim: dict, receipts: list[dict], pax: list[dict], approvals: list[d
     if pax:
         story += [P("Pax: " + "; ".join(f"{p['name']} ({p['department']})" for p in pax), st["BodyText"]),
                   Spacer(1, 6)]
-    head = ["Merchant", "Date", "Category", "Original", "Rate (date)", f"{claim['report_currency']}", "IDR", "Flags"]
+    head = ["Merchant", "Date", "Category", "Original", "Tax / Service / Others", "Rate (date)",
+            f"{claim['report_currency']}", "IDR", "Flags"]
     data = [[P(h) for h in head]]
     for r in rows_for(claim, receipts):
         data.append([P(r["merchant"]), P(r["date"]), P(r["category"]),
                      P(f"{r['currency'] or ''} {r['original_amount'] or ''}"),
+                     P(f"{r['tax'] or '-'} / {r['service'] or '-'} / {r['others'] or '-'}"),
                      P(f"{r['rate'] or '-'} ({r['rate_date'] or '-'})"), P(r["converted_amount"]),
                      P(r["amount_idr"]), P(r["flags"])])
-    t = Table(data, colWidths=[45 * mm, 22 * mm, 22 * mm, 28 * mm, 38 * mm, 26 * mm, 28 * mm, 60 * mm], repeatRows=1)
+    t = Table(data, colWidths=[38 * mm, 20 * mm, 20 * mm, 26 * mm, 30 * mm, 34 * mm, 24 * mm, 26 * mm, 52 * mm], repeatRows=1)
     t.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1F3864")),
                            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("VALIGN", (0, 0), (-1, -1), "TOP")]))

@@ -45,6 +45,9 @@ class FakeRest:
                 if self.user_id:
                     cur.execute("set local role authenticated")
                     cur.execute("select set_config('request.jwt.claim.sub', %s, true)", (self.user_id,))
+                else:
+                    # Same role the Supabase secret key maps to, so missing grants fail here too.
+                    cur.execute("set local role service_role")
                 try:
                     cur.execute(query, params)
                 except psycopg.errors.InsufficientPrivilege as e:
@@ -178,6 +181,10 @@ class FakeRest:
         if len(data) > max_bytes:
             raise DbError(413, "file too large")
         return data
+
+    def remove(self, bucket, paths):
+        for p in paths:
+            STORAGE.pop((bucket, p), None)
 
     def upload(self, bucket, path, data, content_type):
         STORAGE[(bucket, path)] = data

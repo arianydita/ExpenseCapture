@@ -80,8 +80,23 @@ insert into receipts(claim_id,file_path,file_type,file_size_bytes,status)
 select submit_claim('20000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-00000000000a',500000,40);
 select decide_claim('20000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-00000000000b','approved',null);
 do $$ begin if (select status from claims where id='20000000-0000-0000-0000-000000000002') <> 'manager_approved' then raise exception 'dh step skipped'; end if; end $$;
-select decide_claim('20000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-00000000000c','rejected','Missing hotel invoice');
-do $$ begin if (select status||':'||last_rejection_comment from claims where id='20000000-0000-0000-0000-000000000002') <> 'draft:Missing hotel invoice' then raise exception 'reject state wrong'; end if; end $$;
+select decide_claim('20000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-00000000000c','returned','Missing hotel invoice');
+do $$ begin if (select status||':'||last_rejection_comment||':'||ever_submitted::text from claims where id='20000000-0000-0000-0000-000000000002') <> 'draft:Missing hotel invoice:true' then raise exception 'return state wrong'; end if; end $$;
+-- ever_submitted cannot be switched off
+update claims set ever_submitted = false where id='20000000-0000-0000-0000-000000000002';
+do $$ begin if not (select ever_submitted from claims where id='20000000-0000-0000-0000-000000000002') then raise exception 'ever_submitted was cleared'; end if; end $$;
+
+-- 5b. permanent rejection is final
+insert into claims(id,owner_id,purpose,trip_start,trip_end,destinations,countries,report_currency)
+ values ('20000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-00000000000a','Personal','2026-11-02','2026-11-03','{batam}','{ID}','IDR');
+insert into receipts(claim_id,file_path,file_type,file_size_bytes,status)
+ values ('20000000-0000-0000-0000-000000000003','p3','png',1000,'done');
+select submit_claim('20000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-00000000000a',100000,100000);
+select pg_temp.expect_error($$select decide_claim('20000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-00000000000b','rejected','')$$, 'comment');
+select decide_claim('20000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-00000000000b','rejected','Not a business trip');
+do $$ begin if (select status from claims where id='20000000-0000-0000-0000-000000000003') <> 'rejected' then raise exception 'final reject state wrong'; end if; end $$;
+select pg_temp.expect_error($$select decide_claim('20000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-00000000000b','approved',null)$$, 'not awaiting');
+select pg_temp.expect_error($$select submit_claim('20000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-00000000000a',1,1)$$, 'draft');
 
 -- 6. 10-receipt limit and file size limit
 insert into receipts(claim_id,file_path,file_type,file_size_bytes)
@@ -114,13 +129,13 @@ select pg_temp.expect_error($$delete from audit_log$$, 'append-only');
 grant usage on schema public to authenticated;
 set role authenticated;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a', false);
-do $$ begin if (select count(*) from claims) <> 2 then raise exception 'owner should see own 2 claims'; end if; end $$;
+do $$ begin if (select count(*) from claims) <> 3 then raise exception 'owner should see own 3 claims'; end if; end $$;
 select pg_temp.expect_error($$insert into claims(owner_id,purpose,trip_start,trip_end,destinations,countries,report_currency) values ('00000000-0000-0000-0000-00000000000a','x','2026-01-01','2026-01-01','{jakarta}','{ID}','IDR')$$, 'permission denied');
 select pg_temp.expect_error($$update receipt_fields set value = '1'$$, 'permission denied');
 select pg_temp.expect_error($$select submit_claim('20000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-00000000000a',1,1)$$, 'permission denied');
 select pg_temp.expect_error($$select * from rate_limits$$, 'permission denied');
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000b', false);
-do $$ begin if (select count(*) from claims) <> 1 then raise exception 'manager sees only non-draft claims of reports'; end if; end $$;
+do $$ begin if (select count(*) from claims) <> 2 then raise exception 'manager sees only non-draft claims of reports (approved + rejected)'; end if; end $$;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000f', false);
 do $$ begin
   if (select count(*) from claims) <> 0 then raise exception 'other traveller must see nothing'; end if;
@@ -128,6 +143,6 @@ do $$ begin
   if (select count(*) from audit_log) <> 0 then raise exception 'audit log hidden from travellers'; end if;
 end $$;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000d', false);
-do $$ begin if (select count(*) from claims) <> 1 then raise exception 'finance sees non-draft claims only'; end if; end $$;
+do $$ begin if (select count(*) from claims) <> 2 then raise exception 'finance sees non-draft claims only'; end if; end $$;
 reset role;
 select 'ALL DB TESTS PASSED';

@@ -55,6 +55,14 @@ def test_singapore_limits_grade_c():
     assert all(f["severity"] == "warning" and f["clause_ref"] for f in fl)
 
 
+def test_meal_allowance_is_per_person_when_receipt_covers_several_pax():
+    shared = dict(rec("m1", "meals", 140, "SGD"), pax_n=2)                       # 70 each, under S$75
+    assert evaluate(SG, "C", [shared], RULES, conv, TODAY) == []
+    shared3 = dict(rec("m1", "meals", 240, "SGD"), pax_n=3)                      # 80 each, over S$75
+    msgs = " ".join(f["message"] for f in evaluate(SG, "C", [shared3], RULES, conv, TODAY))
+    assert "SGD 80 per person" in msgs
+
+
 def test_grade_a_has_higher_limits():
     rs = [rec("m1", "meals", 90, "SGD"), rec("t1", "transport", 65, "SGD")]
     assert evaluate(SG, "A", rs, RULES, conv, TODAY) == []

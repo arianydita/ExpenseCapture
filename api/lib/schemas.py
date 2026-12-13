@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 Category = Literal["meals", "lodging", "transport", "communication", "other"]
 QualityIssue = Literal["blurry", "cropped", "low_light", "glare", "handwritten", "multiple_receipts",
                        "not_a_receipt", "multi_page", "partially_obscured"]
-FIELDS = ("merchant", "date", "total", "currency", "tax", "category")
+FIELDS = ("merchant", "date", "total", "currency", "tax", "service", "others", "category")
+OPTIONAL_AMOUNTS = ("tax", "service", "others")  # may be absent from a receipt; never flagged as missing
 
 
 class _Strict(BaseModel):
@@ -38,6 +39,13 @@ class LineItemOut(_Strict):
     confidence: float = Field(ge=0, le=1)
 
 
+class OtherCharge(_Strict):
+    label: Optional[str] = None
+    amount: Optional[float] = None
+    confidence: float = Field(ge=0, le=1)
+    source_text: Optional[str] = None
+
+
 class Quality(_Strict):
     is_readable: bool
     issues: list[QualityIssue] = []
@@ -49,6 +57,8 @@ class ReceiptExtraction(_Strict):
     total: FieldNum
     currency: FieldStr
     tax: FieldNum
+    service: FieldNum = FieldNum(value=None, confidence=0.0, reason="not returned")
+    other_charges: list[OtherCharge] = []
     category: FieldStr
     line_items: list[LineItemOut] = []
     language: str = "en"
@@ -81,7 +91,7 @@ class ReceiptExtraction(_Strict):
                             reason="unknown category mapped to other")
         return f
 
-    @field_validator("total", "tax")
+    @field_validator("total", "tax", "service")
     @classmethod
     def _nonneg(cls, f: FieldNum) -> FieldNum:
         if f.value is not None and f.value < 0:
@@ -114,7 +124,7 @@ class UploadSignIn(_Strict):
 
 
 class FieldEdit(_Strict):
-    field: Literal["merchant", "date", "total", "currency", "tax", "category"]
+    field: Literal["merchant", "date", "total", "currency", "tax", "service", "others", "category"]
     value: Optional[str] = Field(default=None, max_length=200)
     confirm_only: bool = False
 
@@ -130,7 +140,7 @@ class SplitsIn(_Strict):
 
 
 class DecisionIn(_Strict):
-    decision: Literal["approved", "rejected"]
+    decision: Literal["approved", "returned", "rejected"]
     comment: Optional[str] = Field(default=None, max_length=1000)
 
 
@@ -158,3 +168,33 @@ class FlagResolve(_Strict):
 class ChatIn(_Strict):
     role: Literal["user", "agent"]
     content: str = Field(min_length=1, max_length=4000)
+
+
+class PaxEdit(_Strict):
+    id: Optional[str] = None
+    name: str = Field(min_length=1, max_length=120)
+    department: str = Field(min_length=1, max_length=120)
+    is_claimant: bool = False
+
+
+class ClaimUpdate(_Strict):
+    purpose: str = Field(min_length=3, max_length=500)
+    trip_start: date
+    trip_end: date
+    destinations: list[str] = Field(min_length=1, max_length=5)
+    report_currency: str = Field(pattern=r"^[A-Z]{3}$")
+    pax: list[PaxEdit] = Field(default=[], max_length=20)
+
+
+class ReceiptPaxIn(_Strict):
+    pax_ids: list[str] = Field(min_length=1, max_length=20)
+
+
+class ConfirmItem(_Strict):
+    receipt_id: str
+    field: Literal["merchant", "date", "total", "currency", "tax", "service", "others", "category"]
+    confirmed: bool
+
+
+class ConfirmationsIn(_Strict):
+    items: list[ConfirmItem] = Field(min_length=1, max_length=120)

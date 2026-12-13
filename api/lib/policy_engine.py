@@ -118,9 +118,9 @@ def evaluate(claim: dict, grade: str, receipts: list[dict], rules: list[dict], c
             if rule:
                 allowance = rule["params"]["in_town"] if place.get("home") else rule["params"]["out_of_town"]
             if rule and allowance and meals:
-                total = _sum(meals, day, "IDR", safe_convert)
+                total = _sum(meals, day, "IDR", safe_convert, per_person=True)
                 if total is not None and total > Decimal(str(allowance)):
-                    flags.append(_flag(rule, meals[0]["id"], f"Meals on {day} total {_fmt(total, 'IDR')}, above the "
+                    flags.append(_flag(rule, meals[0]["id"], f"Meals on {day} come to {_fmt(total, 'IDR')} per person, above the "
                                        f"daily allowance of {_fmt(Decimal(str(allowance)), 'IDR')} ({rule['clause_ref']})."))
             continue
 
@@ -128,10 +128,10 @@ def evaluate(claim: dict, grade: str, receipts: list[dict], rules: list[dict], c
         rule = next((x for x in _rules(rules, "meal_per_diem_intl")
                      if x["params"]["country"] == country and x["params"]["grade"] == grade), None)
         if rule and meals:
-            total = _sum(meals, day, cur, safe_convert)
+            total = _sum(meals, day, cur, safe_convert, per_person=True)
             lim = Decimal(str(rule["params"]["amount"]))
             if total is not None and total > lim:
-                flags.append(_flag(rule, meals[0]["id"], f"Meals on {day} total {_fmt(total, cur)}, above the "
+                flags.append(_flag(rule, meals[0]["id"], f"Meals on {day} come to {_fmt(total, cur)} per person, above the "
                                                           f"{_fmt(lim, cur)} per diem (§7.2)."))
         rule = next((x for x in _rules(rules, "max_per_day") if x["params"]["country"] == country
                      and x["params"]["grade"] == grade and x["params"]["category"] == "transport"), None)
@@ -152,7 +152,11 @@ def evaluate(claim: dict, grade: str, receipts: list[dict], rules: list[dict], c
                 if amt is None:
                     parts = None
                     break
-                parts.append(amt / nights if r.get("category") == "lodging" else amt)
+                if r.get("category") == "lodging":
+                    amt = amt / nights
+                elif r.get("category") == "meals":
+                    amt = amt / max(1, int(r.get("pax_n") or 1))  # traveller's own share
+                parts.append(amt)
             lim = Decimal(str(rule["params"]["amount"]))
             if parts and sum(parts) > lim:
                 flags.append(_flag(rule, items[0]["id"], f"Spending on {day} is about {_fmt(sum(parts), 'USD')}, "
@@ -160,11 +164,12 @@ def evaluate(claim: dict, grade: str, receipts: list[dict], rules: list[dict], c
     return flags
 
 
-def _sum(items: list[dict], day: str, to: str, conv) -> Decimal | None:
+def _sum(items: list[dict], day: str, to: str, conv, per_person: bool = False) -> Decimal | None:
+    """Daily sum. For meals the allowance is per person, so each receipt counts as total / pax on it."""
     total = Decimal(0)
     for r in items:
         amt = conv(r["total"], day, r["currency"], to)
         if amt is None:
             return None
-        total += amt
+        total += amt / max(1, int(r.get("pax_n") or 1)) if per_person else amt
     return total
